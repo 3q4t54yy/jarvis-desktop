@@ -1,0 +1,101 @@
+name: Build & Release JARVIS Windows Installer (x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.1). Leave empty to read from tag or default 1.0.0."
+        required: false
+        type: string
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        shell: pwsh
+        run: |
+          $inputVer = "${{ inputs.version }}".Trim().TrimStart('v')
+          if ($inputVer) {
+            $ver = $inputVer
+          } elseif ("${{ github.ref }}" -match "^refs/tags/v(.+)$") {
+            $ver = $Matches[1]
+          } else {
+            $ver = "1.0.0"
+          }
+          $tag = "v$ver"
+          $date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd")
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "date=$date" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Set up Python 3.12 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+
+      - name: Install Python build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build JARVIS.exe (PyInstaller x64)
+        shell: pwsh
+        run: |
+          $args = @("--noconfirm", "--onefile", "--windowed", "--name", "JARVIS", "--hidden-import", "pystray._win32")
+          if (Test-Path "jarvis.ico") { $args += "--icon=jarvis.ico" }
+          $args += "jarvis_desktop.py"
+          pyinstaller @args
+          if (-not (Test-Path "dist/JARVIS.exe")) { throw "dist/JARVIS.exe missing." }
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Build JARVIS-Setup-x64.exe (Inno Setup 6)
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=${{ steps.meta.outputs.version }}" "jarvis.iss"
+          if (-not (Test-Path "Output/JARVIS-Setup-x64.exe")) { throw "Output/JARVIS-Setup-x64.exe missing." }
+
+      - name: Compute SHA-256 checksum
+        id: hash
+        shell: pwsh
+        run: |
+          $exe = Get-Item "Output/JARVIS-Setup-x64.exe"
+          $sha = (Get-FileHash -Algorithm SHA256 -Path $exe.FullName).Hash.ToLower()
+          "$sha  JARVIS-Setup-x64.exe" | Set-Content -Path "Output/JARVIS-Setup-x64.exe.sha256" -Encoding ASCII
+          $sizeMb = [math]::Round($exe.Length / 1MB, 2)
+          "sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "size_mb=$sizeMb" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Create or update GitHub Release with standalone .exe asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "JARVIS Assistant ${{ steps.meta.outputs.tag }}"
+          make_latest: "true"
+          draft: false
+          prerelease: false
+          body: |
+            ## JARVIS Assistant ${{ steps.meta.outputs.tag }} (Windows x64)
+            - **Версия:** `${{ steps.meta.outputs.version }}`
+            - **Дата:** `${{ steps.meta.outputs.date }}`
+            - **Файл:** `JARVIS-Setup-x64.exe` (${{ steps.hash.outputs.size_mb }} MB)
+            - **SHA-256:** `${{ steps.hash.outputs.sha256 }}`
+          files: |
+            Output/JARVIS-Setup-x64.exe
+            Output/JARVIS-Setup-x64.exe.sha256
